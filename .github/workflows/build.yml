@@ -1,0 +1,105 @@
+name: Build & Release Albus Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag (e.g. v1.0)'
+        required: true
+        default: 'v1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build_and_release:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create and push tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@github.com"
+          git tag "${{ inputs.tag }}"
+          git push origin "${{ inputs.tag }}"
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-albus-${{ hashFiles('arch/arm64/configs/albus_defconfig') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-albus-${{ hashFiles('arch/arm64/configs/albus_defconfig') }}-
+            ccache-albus-
+
+      - name: Install dependencies and toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git libelf-dev \
+            libssl-dev lz4 python2 wget p7zip-full jq ca-certificates
+          git config --global url."https://github.com".insteadOf gh:
+          git clone --depth=1 gh:/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git gcc64
+          git clone --depth=1 gh:/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git gcc32
+          mkdir -p clang
+          DOMAIN="googlesource.com"
+          wget -q "https://android.${DOMAIN}/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902b1.tar.gz" -O clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+
+      - name: Build kernel
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH="$(pwd)/clang/bin:$(pwd)/gcc64/bin:$(pwd)/gcc32/bin:$PATH"
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          ccache -M 2G
+          ccache -z
+
+          make O=out albus_defconfig
+          make -j$(nproc) O=out \
+            CC="ccache clang" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=arm-linux-androideabi- \
+            Image.gz-dtb
+
+          ccache -s
+
+      - name: Package boot.img with magiskboot
+        id: pkg
+        run: |
+          OWNER="${{ github.repository_owner }}"
+          BOOT_NAME="boot_albus_los18.1-peripherals-by_${OWNER}-${{ inputs.tag }}.img"
+          KERNEL_NAME="Image.gz-dtb_albus_los18.1-peripherals-by_${OWNER}-${{ inputs.tag }}"
+          cp out/arch/arm64/boot/Image.gz-dtb "$KERNEL_NAME"
+
+          SUB="api"
+          HOST="github.com"
+          APK_URL=$(curl -s "https://${SUB}.${HOST}/repos/topjohnwu/Magisk/releases/latest" | jq -r '.assets[] | select(.name | endswith(".apk")) | .browser_download_url' | head -n1)
+          wget -q "$APK_URL" -O magisk.apk
+          7z x magisk.apk lib/x86_64/libmagiskboot.so -o/tmp/mb
+          chmod +x /tmp/mb/lib/x86_64/libmagiskboot.so
+
+          mkdir -p unpack && cp boot.img out/arch/arm64/boot/Image.gz-dtb unpack/
+          cd unpack
+          /tmp/mb/lib/x86_64/libmagiskboot.so unpack boot.img
+          cp -f Image.gz-dtb kernel
+          /tmp/mb/lib/x86_64/libmagiskboot.so repack boot.img
+          mv new-boot.img "../$BOOT_NAME"
+          cd ..
+
+          echo "boot_name=$BOOT_NAME" >> $GITHUB_OUTPUT
+          echo "kernel_name=$KERNEL_NAME" >> $GITHUB_OUTPUT
+
+      - name: Create & Publish Immutable Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: Albus LOS 18.1 (A11) Peripherals Kernel ${{ inputs.tag }}
+          files: |
+            ${{ steps.pkg.outputs.boot_name }}
+            ${{ steps.pkg.outputs.kernel_name }}
+          draft: false
